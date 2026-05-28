@@ -216,3 +216,54 @@ def test_utilization_analysis(tmp_path):
     from openpyxl import load_workbook
     wb = load_workbook(out)
     assert "Analisi Utilizzo" in wb.sheetnames
+
+
+def test_presence_ranking(tmp_path):
+    """Classifica presenze: driver più attivo rank 1, vs_media corretto."""
+    import pandas as pd
+    from main import compute_presence, write_excel
+    from datetime import date
+
+    # Settimana lun-ven (5 gg Lun-Sab)
+    week = [date(2024, 1, d) for d in range(1, 6)]
+
+    rows = []
+    # Driver A: lavora tutti e 5 i giorni → tasso 100%
+    for d in week:
+        rows.append({"Driver": "Driver A", "Date": d,
+                     "drive_sec": 3600, "work_sec": 0, "avail_sec": 0,
+                     "total_sec": 3600, "note": "", "Source File": "a.ddd"})
+    # Driver B: lavora Lun/Mer/Ven su periodo Lun-Ven → tasso 3/5 = 60%
+    for d in [week[0], week[2], week[4]]:
+        rows.append({"Driver": "Driver B", "Date": d,
+                     "drive_sec": 3600, "work_sec": 0, "avail_sec": 0,
+                     "total_sec": 3600, "note": "", "Source File": "b.ddd"})
+
+    df = pd.DataFrame(rows)
+    result = compute_presence(df)
+    per_driver = result["per_driver"]
+
+    # A deve essere rank 1
+    assert per_driver.iloc[0]["Driver"] == "Driver A"
+    assert per_driver.iloc[0]["rank"] == 1
+    assert per_driver.iloc[0]["tasso_pct"] == 100.0
+
+    # B rank 2, tasso 60%
+    assert per_driver.iloc[1]["Driver"] == "Driver B"
+    assert per_driver.iloc[1]["tasso_pct"] == 60.0
+
+    # vs_media: media = 80%, A = +20, B = -20
+    assert abs(per_driver.iloc[0]["vs_media_pp"] - 20.0) < 0.1
+    assert abs(per_driver.iloc[1]["vs_media_pp"] - (-20.0)) < 0.1
+
+    # monthly: A ha 5 gg, B ha 3 gg nel mese
+    monthly = result["monthly"]
+    assert int(monthly[monthly["Driver"] == "Driver A"].iloc[0]["gg_attivi"]) == 5
+    assert int(monthly[monthly["Driver"] == "Driver B"].iloc[0]["gg_attivi"]) == 3
+
+    # Excel genera foglio Presenze
+    out = tmp_path / "pres_test.xlsx"
+    write_excel(df, out)
+    from openpyxl import load_workbook
+    wb = load_workbook(out)
+    assert "Presenze" in wb.sheetnames

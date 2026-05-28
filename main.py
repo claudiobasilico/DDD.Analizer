@@ -708,6 +708,219 @@ def _write_utilization_sheet(wb: Workbook, df: pd.DataFrame) -> None:
             )
 
 
+_RANK1_FILL = PatternFill("solid", fgColor="FFD700")   # oro
+_RANK2_FILL = PatternFill("solid", fgColor="C0C0C0")   # argento
+_RANK3_FILL = PatternFill("solid", fgColor="CD7F32")   # bronzo
+_RANK_FONT  = Font(bold=True, color="000000")
+
+
+def _rank_fill(rank: int) -> PatternFill | None:
+    if rank == 1: return _RANK1_FILL
+    if rank == 2: return _RANK2_FILL
+    if rank == 3: return _RANK3_FILL
+    return None
+
+
+def compute_presence(df: pd.DataFrame) -> dict:
+    """
+    Calcola presenze per conducente:
+      - per_driver: classifica per tasso presenza (gg attivi Lun-Sab / gg Lun-Sab nel periodo)
+      - monthly:    breakdown mensile per conducente
+    """
+    import numpy as np
+    df2 = df.copy()
+    df2["_date"] = pd.to_datetime(df2["Date"])
+    df2["month"] = df2["_date"].dt.to_period("M")
+    df2["dow"]   = df2["_date"].dt.dayofweek   # 0=Mon … 6=Sun
+
+    per_driver_rows = []
+    for driver, grp in df2.groupby("Driver"):
+        first = grp["_date"].min()
+        last  = grp["_date"].max()
+        all_days     = pd.date_range(first, last, freq="D")
+        gg_lun_sab   = sum(1 for d in all_days if d.dayofweek < 6)
+        gg_domenica_cal = sum(1 for d in all_days if d.dayofweek == 6)
+
+        attivi_lun_sab  = int((grp["dow"] < 6).sum())
+        attivi_domenica = int((grp["dow"] == 6).sum())
+        inattivi        = gg_lun_sab - attivi_lun_sab
+
+        tasso = attivi_lun_sab / gg_lun_sab * 100 if gg_lun_sab > 0 else 0
+
+        per_driver_rows.append({
+            "Driver":           driver,
+            "first_date":       first.date(),
+            "last_date":        last.date(),
+            "gg_periodo":       len(all_days),
+            "gg_lun_sab":       gg_lun_sab,
+            "gg_attivi":        attivi_lun_sab,
+            "gg_inattivi":      inattivi,
+            "gg_domenica_lav":  attivi_domenica,
+            "tasso_pct":        round(tasso, 1),
+        })
+
+    per_driver = (
+        pd.DataFrame(per_driver_rows)
+        .sort_values("tasso_pct", ascending=False)
+        .reset_index(drop=True)
+    )
+    per_driver["rank"] = per_driver.index + 1
+
+    # media colleghi (esclude il driver stesso)
+    mean_tasso = per_driver["tasso_pct"].mean()
+    per_driver["vs_media_pp"] = (per_driver["tasso_pct"] - mean_tasso).round(1)
+
+    # ── Dettaglio mensile ─────────────────────────────────────────────────────
+    monthly_rows = []
+    for (driver, month), grp in df2.groupby(["Driver", "month"]):
+        p_start = month.to_timestamp()
+        p_end   = month.to_timestamp("D", "e")
+        all_m   = pd.date_range(p_start, p_end, freq="D")
+        ls_mese = sum(1 for d in all_m if d.dayofweek < 6)
+        gg_att  = int((grp["dow"] < 6).sum())
+        gg_dom  = int((grp["dow"] == 6).sum())
+        tasso_m = gg_att / ls_mese * 100 if ls_mese > 0 else 0
+        monthly_rows.append({
+            "Driver":          driver,
+            "Mese":            str(month),
+            "gg_attivi":       gg_att,
+            "gg_domenica_lav": gg_dom,
+            "gg_lun_sab_mese": ls_mese,
+            "gg_inattivi":     ls_mese - gg_att,
+            "tasso_pct":       round(tasso_m, 1),
+        })
+
+    monthly = pd.DataFrame(monthly_rows).sort_values(["Driver", "Mese"])
+    return {"per_driver": per_driver, "monthly": monthly}
+
+
+def _write_presence_sheet(wb: Workbook, df: pd.DataFrame) -> None:
+    ws = wb.create_sheet("Presenze")
+    data = compute_presence(df)
+    n_drivers = len(data["per_driver"])
+
+    # ── Sezione A: Classifica ─────────────────────────────────────────────────
+    A_COLS = [
+        ("rank",           "Rank"),
+        ("Driver",         "Driver"),
+        ("first_date",     "Dal"),
+        ("last_date",      "Al"),
+        ("gg_periodo",     "Gg periodo"),
+        ("gg_lun_sab",     "Gg Lun-Sab"),
+        ("gg_attivi",      "Gg lavorati"),
+        ("gg_inattivi",    "Gg assenti"),
+        ("gg_domenica_lav","Dom lavorate"),
+        ("tasso_pct",      "Tasso presenza %"),
+        ("vs_media_pp",    "vs Media (pp)"),
+    ]
+    N_COLS = len(A_COLS)
+
+    cur = 1
+    _section_header(ws, cur, "A — CLASSIFICA PRESENZE  (giorni attivi / giorni Lun-Sab nel periodo)", N_COLS)
+    cur += 1
+    for c_idx, (_, display) in enumerate(A_COLS, 1):
+        cell = ws.cell(row=cur, column=c_idx, value=display)
+        cell.fill = _HEADER_FILL; cell.font = _HEADER_FONT
+    cur += 1
+
+    for _, row in data["per_driver"].iterrows():
+        rank     = int(row["rank"])
+        tasso    = float(row["tasso_pct"])
+        vs_media = float(row["vs_media_pp"])
+        rfill    = _rank_fill(rank)
+
+        for c_idx, (internal, _) in enumerate(A_COLS, 1):
+            val = row.get(internal)
+            if internal in ("gg_periodo", "gg_lun_sab", "gg_attivi",
+                            "gg_inattivi", "gg_domenica_lav", "rank"):
+                val = int(val) if val is not None else None
+            elif internal in ("tasso_pct", "vs_media_pp"):
+                val = float(val)
+            elif internal in ("first_date", "last_date"):
+                val = str(val)
+
+            cell = ws.cell(row=cur, column=c_idx, value=val)
+
+            if rfill:
+                cell.fill = rfill
+                cell.font = _RANK_FONT
+            elif internal == "tasso_pct":
+                # barra visiva: gradiente verde↔rosso
+                if tasso >= 80:
+                    cell.fill = _OK_FILL
+                elif tasso >= 60:
+                    cell.fill = _WARN_FILL
+                else:
+                    cell.fill = _NOK_FILL
+            elif internal == "vs_media_pp":
+                if vs_media > 0:
+                    cell.fill = _OK_FILL
+                elif vs_media < -10:
+                    cell.fill = _NOK_FILL
+
+        cur += 1
+
+    # riga media colleghi
+    mean_row = data["per_driver"]["tasso_pct"].mean()
+    mean_gg  = data["per_driver"]["gg_attivi"].mean()
+    ws.cell(row=cur, column=1, value="—").fill = _TOTAL_FILL
+    ws.cell(row=cur, column=2, value="MEDIA COLLEGHI").fill = _TOTAL_FILL
+    ws.cell(row=cur, column=2).font = _TOTAL_FONT
+    ws.cell(row=cur, column=7, value=round(mean_gg, 1)).fill = _TOTAL_FILL
+    ws.cell(row=cur, column=10, value=round(mean_row, 1)).fill = _TOTAL_FILL
+    for c in range(1, N_COLS + 1):
+        ws.cell(row=cur, column=c).fill = _TOTAL_FILL
+    ws.cell(row=cur, column=2).font = _TOTAL_FONT
+    ws.cell(row=cur, column=7, value=round(mean_gg, 1))
+    ws.cell(row=cur, column=10, value=round(mean_row, 1))
+    cur += 2
+
+    # ── Sezione B: Dettaglio mensile ──────────────────────────────────────────
+    B_COLS = [
+        ("Driver",          "Driver"),
+        ("Mese",            "Mese"),
+        ("gg_lun_sab_mese", "Gg Lun-Sab"),
+        ("gg_attivi",       "Gg lavorati"),
+        ("gg_inattivi",     "Gg assenti"),
+        ("gg_domenica_lav", "Dom lavorate"),
+        ("tasso_pct",       "Tasso %"),
+    ]
+
+    _section_header(ws, cur, "B — DETTAGLIO MENSILE", N_COLS)
+    cur += 1
+    for c_idx, (_, display) in enumerate(B_COLS, 1):
+        cell = ws.cell(row=cur, column=c_idx, value=display)
+        cell.fill = _HEADER_FILL; cell.font = _HEADER_FONT
+    cur += 1
+
+    alt = False
+    prev_driver = None
+    for _, row in data["monthly"].iterrows():
+        driver = row["Driver"]
+        if driver != prev_driver:
+            alt = False
+            prev_driver = driver
+        tasso = float(row["tasso_pct"])
+        base  = _ALT_FILL if alt else None
+        for c_idx, (internal, _) in enumerate(B_COLS, 1):
+            val = row.get(internal)
+            if internal in ("gg_lun_sab_mese", "gg_attivi", "gg_inattivi", "gg_domenica_lav"):
+                val = int(val)
+            elif internal == "tasso_pct":
+                val = float(val)
+            cell = ws.cell(row=cur, column=c_idx, value=val)
+            if internal == "tasso_pct":
+                if tasso >= 80:   cell.fill = _OK_FILL
+                elif tasso >= 60: cell.fill = _WARN_FILL
+                else:             cell.fill = _NOK_FILL
+            elif base:
+                cell.fill = base
+        alt = not alt
+        cur += 1
+
+    _autofit(ws)
+
+
 def write_excel(df: pd.DataFrame, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     wb = Workbook()
@@ -715,6 +928,7 @@ def write_excel(df: pd.DataFrame, path: Path) -> None:
     _write_summary_sheet(wb, df)
     _write_weekly_analysis_sheet(wb, df)
     _write_utilization_sheet(wb, df)
+    _write_presence_sheet(wb, df)
     wb.save(path)
 
 
