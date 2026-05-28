@@ -48,20 +48,20 @@ La cartella di output viene creata automaticamente se non esiste.
 
 ## Output Excel
 
-Il file contiene tre fogli:
+Il file contiene **cinque fogli**:
 
-### Dati
+### 1 — Dati
 Riga per riga, un giorno per conducente. Colori:
 - **Giallo** — guida tra 9h e 10h (limite ordinario EU superato)
 - **Rosso** — guida oltre 10h (limite assoluto EU superato)
 
 Colonne: Driver, Date, Daily Drive, Work, Availability, Total work time, Note, Source File
 
-### Riepilogo
+### 2 — Riepilogo
 Totali mensili per conducente + riga TOTALE GENERALE.
 
-### Analisi Settimanale
-Metriche settimanali EU Reg. 561/2006 (lunedì–domenica):
+### 3 — Analisi Settimanale
+Conformità EU Reg. 561/2006 (settimana lunedì–domenica):
 
 | Colonna | Soglia |
 |---|---|
@@ -71,6 +71,36 @@ Metriche settimanali EU Reg. 561/2006 (lunedì–domenica):
 | Gg >10h | Giorni con guida oltre 10h (max 2/settimana) |
 | Max giorn. | Massimo giornaliero della settimana |
 | Media giorn. | Media giornaliera della settimana |
+
+### 4 — Analisi Utilizzo
+Efficienza operativa rispetto al potenziale disponibile. Tre sezioni:
+
+**A — Utilizzo settimanale** `(ore produttive / giorni lavorati × 9h)`
+
+| Classe | Tasso | Colore |
+|---|---|---|
+| SOTTO-UTILIZZATO | < 50% | Azzurro |
+| MODERATO | 50–75% | Giallo |
+| OTTIMALE | 75–95% | Verde |
+| ALTA INTENSITÀ | ≥ 95% | Rosso |
+
+Colonne aggiuntive: ore disponibilità (attesa non produttiva), margine EU rimasto (h).
+
+**B — Profilo per giorno della settimana** — media su tutto il periodo per individuare giorni sistematicamente sottoutilizzati (es. lunedì sempre scarico → ottimizzare pianificazione).
+
+**C — Riepilogo conducente** — media utilizzo%, variabilità scheduling (CV%), ore disponibilità totali recuperabili, profilo sintetico: es. `SOTTO-UTILIZZATO · scheduling irregolare · 21h attesa recuperabili`.
+
+### 5 — Presenze
+Confronto tra colleghi su presenza e attività.
+
+**A — Classifica** (ordinata per tasso presenza decrescente):
+- Rank con colori oro/argento/bronzo per i primi tre
+- Tasso presenza % = giorni attivi Lun-Sab / giorni Lun-Sab nel periodo
+- **vs Media (pp)**: punti percentuali sopra/sotto la media di tutti i colleghi
+- Domeniche lavorate evidenziate
+- Riga "MEDIA COLLEGHI" in fondo
+
+**B — Dettaglio mensile** — stessa metrica scomposta per mese, utile per rilevare assenze prolungate o stagionalità.
 
 ## Gestione file multipli / sovrapposizioni
 
