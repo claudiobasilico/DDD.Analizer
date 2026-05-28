@@ -1,0 +1,505 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Estrae le ore giornaliere dai file .ddd di una cartella
+e genera un file Excel (.xlsx) ordinato per conducente e data.
+
+Dipendenze:
+    pip install pandas openpyxl
+    Python >= 3.9 (zoneinfo incluso nella stdlib)
+    ddd_reader.py — parser binario nativo incluso nel progetto
+"""
+
+from pathlib import Path
+import sys
+import configparser
+from datetime import datetime, timedelta
+from collections import defaultdict
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+_CONFIG_FILE = Path(__file__).parent / "config.ini"
+
+
+def load_config() -> dict:
+    cfg = configparser.ConfigParser()
+    result = {"input_paths": [], "output_path": None, "tz": "Europe/Rome"}
+    if not _CONFIG_FILE.exists():
+        return result
+    cfg.read(_CONFIG_FILE, encoding="utf-8")
+    if cfg.has_option("paths", "input"):
+        result["input_paths"] = [
+            Path(p.strip())
+            for p in cfg.get("paths", "input").splitlines()
+            if p.strip()
+        ]
+    if cfg.has_option("paths", "output"):
+        v = cfg.get("paths", "output").strip()
+        if v:
+            result["output_path"] = Path(v)
+    if cfg.has_option("settings", "tz"):
+        result["tz"] = cfg.get("settings", "tz").strip()
+    return result
+
+import pandas as pd
+from ddd_reader import Reader, ActivityKind
+from openpyxl import Workbook
+from openpyxl.styles import PatternFill, Font
+from openpyxl.utils import get_column_letter
+
+# EU Reg. 561/2006 limits (seconds)
+_EU_DAILY_NORMAL   = 9 * 3600    # 9h — limite giornaliero ordinario
+_EU_DAILY_EXTENDED = 10 * 3600   # 10h — limite giornaliero esteso (max 2x/settimana)
+_EU_WEEKLY         = 56 * 3600   # 56h — limite settimanale
+_EU_BIWEEKLY       = 90 * 3600   # 90h — limite bisettimanale
+
+
+def _add_seconds(stats: dict, kind: ActivityKind, seconds: int) -> None:
+    if kind == ActivityKind.DRIVING:
+        stats["drive_sec"] += seconds
+    elif kind == ActivityKind.WORKING:
+        stats["work_sec"] += seconds
+    elif kind == ActivityKind.AVAILABILITY:
+        stats["avail_sec"] += seconds
+
+
+def parse_ddd_file(path: Path, tz: ZoneInfo) -> list[dict]:
+    reader = Reader.from_file(path)
+
+    driver_name = (reader.identification.driver_card_holder_name or "Unknown").strip().title()
+
+    # Accumula secondi (non minuti) per evitare perdita di precisione sub-minuto
+    daily_stats: dict = defaultdict(lambda: {"drive_sec": 0, "work_sec": 0, "avail_sec": 0})
+
+    for act in reader.activities:
+        # Converte in ora locale: il giorno di riferimento è quello locale del conducente,
+        # non UTC (un'attività 23:00–01:00 CET deve dividersi su due giorni locali).
+        start = act.start_time.astimezone(tz)
+        end = act.end_time.astimezone(tz)
+        current = start
+
+        while current.date() < end.date():
+            next_midnight = datetime.combine(
+                current.date() + timedelta(days=1), datetime.min.time(), tzinfo=tz
+            )
+            slice_end = min(next_midnight, end)
+            _add_seconds(daily_stats[current.date()], act.kind, int((slice_end - current).total_seconds()))
+            current = slice_end
+
+        _add_seconds(daily_stats[current.date()], act.kind, int((end - current).total_seconds()))
+
+    rows = []
+    for d, v in daily_stats.items():
+        drive = v["drive_sec"]
+        if drive > 86400:
+            print(f"ATTENZIONE: guida >24h in {driver_name} {d} ({drive/3600:.1f}h) — dati corrotti ignorati", file=sys.stderr)
+            continue
+        if drive > _EU_DAILY_EXTENDED:
+            note = f">10h ({drive//3600}:{(drive%3600)//60:02d})"
+        elif drive > _EU_DAILY_NORMAL:
+            note = f">9h ({drive//3600}:{(drive%3600)//60:02d})"
+        else:
+            note = ""
+        rows.append({
+            "Driver": driver_name,
+            "Date": d,
+            "drive_sec": drive,
+            "work_sec": v["work_sec"],
+            "avail_sec": v["avail_sec"],
+            "total_sec": drive + v["work_sec"],
+            "note": note,
+            "Source File": path.name,
+        })
+    return rows
+
+
+_HEADER_FILL  = PatternFill("solid", fgColor="1F4E79")
+_HEADER_FONT  = Font(bold=True, color="FFFFFF")
+_ALT_FILL     = PatternFill("solid", fgColor="DCE6F1")
+_TOTAL_FILL   = PatternFill("solid", fgColor="BDD7EE")
+_TOTAL_FONT   = Font(bold=True)
+_WARN_FILL    = PatternFill("solid", fgColor="FFEB9C")   # giallo — >9h guida
+_VIOL_FILL    = PatternFill("solid", fgColor="FFC7CE")   # rosso  — >10h guida
+_WARN_FONT    = Font(bold=False, color="9C5700")
+_VIOL_FONT    = Font(bold=True,  color="9C0006")
+_TIME_FORMAT  = "[h]:mm"
+
+# Internal column name → Excel display header
+_COL_MAP = [
+    ("Driver",      "Driver"),
+    ("Date",        "Date"),
+    ("drive_sec",   "Daily Drive"),
+    ("work_sec",    "Work"),
+    ("avail_sec",   "Availability"),
+    ("total_sec",   "Total work time"),
+    ("note",        "Note"),
+    ("Source File", "Source File"),
+]
+_TIME_INTERNAL = {"drive_sec", "work_sec", "avail_sec", "total_sec"}
+
+
+def _xl_time(seconds: int) -> float:
+    return seconds / 86400.0
+
+
+def _autofit(ws) -> None:
+    for col_cells in ws.columns:
+        max_len = max(
+            (len(str(c.value)) for c in col_cells if c.value is not None),
+            default=8,
+        )
+        ws.column_dimensions[get_column_letter(col_cells[0].column)].width = min(max_len + 2, 40)
+
+
+def _write_data_sheet(wb: Workbook, df: pd.DataFrame) -> None:
+    ws = wb.active
+    ws.title = "Dati"
+
+    # Validate required columns
+    required = {col for col, _ in _COL_MAP}
+    missing = required - set(df.columns)
+    if missing:
+        raise ValueError(f"DataFrame missing required columns: {missing}")
+
+    headers = [display for _, display in _COL_MAP]
+    for c_idx, h in enumerate(headers, 1):
+        cell = ws.cell(row=1, column=c_idx, value=h)
+        cell.fill = _HEADER_FILL
+        cell.font = _HEADER_FONT
+    ws.freeze_panes = "A2"
+
+    row_idx = 2
+    alt = False
+    for driver, group in df.groupby("Driver", sort=True):
+        group_sorted = group.sort_values("Date")
+        driver_totals = {col: 0 for col in _TIME_INTERNAL}
+
+        for _, data_row in group_sorted.iterrows():
+            drive = int(data_row["drive_sec"])
+            if drive > _EU_DAILY_EXTENDED:
+                row_fill = _VIOL_FILL
+                row_font = _VIOL_FONT
+            elif drive > _EU_DAILY_NORMAL:
+                row_fill = _WARN_FILL
+                row_font = _WARN_FONT
+            else:
+                row_fill = _ALT_FILL if alt else None
+                row_font = None
+            for c_idx, (internal, _) in enumerate(_COL_MAP, 1):
+                val = data_row[internal]
+                if internal in _TIME_INTERNAL:
+                    val = _xl_time(int(val))
+                cell = ws.cell(row=row_idx, column=c_idx, value=val)
+                if internal in _TIME_INTERNAL:
+                    cell.number_format = _TIME_FORMAT
+                if row_fill:
+                    cell.fill = row_fill
+                if row_font:
+                    cell.font = row_font
+                if internal == "Date":
+                    cell.number_format = "YYYY-MM-DD"
+            for col in _TIME_INTERNAL:
+                driver_totals[col] += int(data_row[col])
+            alt = not alt
+            row_idx += 1
+
+        # Totals row for this driver
+        for c_idx, (internal, _) in enumerate(_COL_MAP, 1):
+            if internal == "Driver":
+                val = f"{driver} — Totale"
+            elif internal in _TIME_INTERNAL:
+                val = _xl_time(driver_totals[internal])
+            else:
+                val = None
+            cell = ws.cell(row=row_idx, column=c_idx, value=val)
+            cell.fill = _TOTAL_FILL
+            cell.font = _TOTAL_FONT
+            if internal in _TIME_INTERNAL and val is not None:
+                cell.number_format = _TIME_FORMAT
+        row_idx += 1
+
+    _autofit(ws)
+    # Ensure time columns are wide enough for [h]:mm rendered values
+    for c_idx, (internal, _) in enumerate(_COL_MAP, 1):
+        if internal in _TIME_INTERNAL:
+            col_letter = get_column_letter(c_idx)
+            ws.column_dimensions[col_letter].width = max(
+                ws.column_dimensions[col_letter].width, 10
+            )
+
+
+def _write_summary_sheet(wb: Workbook, df: pd.DataFrame) -> None:
+    ws = wb.create_sheet("Riepilogo")
+
+    sum_cols = [
+        ("Driver",     "Driver"),
+        ("Month",      "Month"),
+        ("drive_sec",  "Daily Drive"),
+        ("work_sec",   "Work"),
+        ("avail_sec",  "Availability"),
+        ("total_sec",  "Total work time"),
+    ]
+
+    df2 = df.copy()
+    df2["Month"] = pd.to_datetime(df2["Date"]).dt.to_period("M").astype(str)
+
+    summary = (
+        df2.groupby(["Driver", "Month"], sort=True)[list(_TIME_INTERNAL)]
+        .sum()
+        .reset_index()
+    )
+
+    for c_idx, (_, display) in enumerate(sum_cols, 1):
+        cell = ws.cell(row=1, column=c_idx, value=display)
+        cell.fill = _HEADER_FILL
+        cell.font = _HEADER_FONT
+    ws.freeze_panes = "A2"
+
+    grand_totals = {col: 0 for col in _TIME_INTERNAL}
+    alt = False
+    for row_idx, (_, data_row) in enumerate(summary.iterrows(), 2):
+        fill = _ALT_FILL if alt else None
+        for c_idx, (internal, _) in enumerate(sum_cols, 1):
+            val = data_row[internal]
+            if internal in _TIME_INTERNAL:
+                grand_totals[internal] += int(val)
+                val = _xl_time(int(val))
+            cell = ws.cell(row=row_idx, column=c_idx, value=val)
+            if internal in _TIME_INTERNAL:
+                cell.number_format = _TIME_FORMAT
+            if fill:
+                cell.fill = fill
+        alt = not alt
+
+    # Grand totals row
+    total_row_idx = len(summary) + 2
+    for c_idx, (internal, _) in enumerate(sum_cols, 1):
+        if internal == "Driver":
+            val = "TOTALE GENERALE"
+        elif internal == "Month":
+            val = None
+        else:
+            val = _xl_time(grand_totals[internal])
+        cell = ws.cell(row=total_row_idx, column=c_idx, value=val)
+        cell.fill = _TOTAL_FILL
+        cell.font = _TOTAL_FONT
+        if internal in _TIME_INTERNAL and val is not None:
+            cell.number_format = _TIME_FORMAT
+
+    _autofit(ws)
+
+
+def compute_weekly_analysis(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Metriche settimanali per analista EU Reg. 561/2006.
+    Settimana = lunedì-domenica (EU Art. 4(m)).
+    """
+    df2 = df.copy()
+    df2["_date"] = pd.to_datetime(df2["Date"])
+    # Periodi settimanali Mon-Sun
+    df2["week"] = df2["_date"].dt.to_period("W-SUN")
+
+    agg = (
+        df2.groupby(["Driver", "week"], sort=True)
+        .agg(
+            drive_sec      = ("drive_sec",  "sum"),
+            work_sec       = ("work_sec",   "sum"),
+            avail_sec      = ("avail_sec",  "sum"),
+            total_sec      = ("total_sec",  "sum"),
+            giorni         = ("Date",       "count"),
+            giorni_gt_9h   = ("drive_sec",  lambda x: int((x > _EU_DAILY_NORMAL).sum())),
+            giorni_gt_10h  = ("drive_sec",  lambda x: int((x > _EU_DAILY_EXTENDED).sum())),
+            max_daily_drive= ("drive_sec",  "max"),
+            date_min       = ("_date",      "min"),
+            date_max       = ("_date",      "max"),
+        )
+        .reset_index()
+    )
+
+    agg["ok_56h"] = agg["drive_sec"] <= _EU_WEEKLY
+
+    # Rolling biweekly sum per driver
+    rows = []
+    for driver, grp in agg.groupby("Driver"):
+        grp = grp.sort_values("week").copy()
+        grp["bisett_drive_sec"] = grp["drive_sec"].rolling(2, min_periods=2).sum()
+        grp["ok_90h"] = grp["bisett_drive_sec"].apply(
+            lambda v: True if pd.isna(v) else v <= _EU_BIWEEKLY
+        )
+        rows.append(grp)
+
+    result = pd.concat(rows, ignore_index=True) if rows else agg
+    result["week_label"] = result.apply(
+        lambda r: f"{r['date_min'].strftime('%d/%m')}–{r['date_max'].strftime('%d/%m/%Y')}", axis=1
+    )
+    return result
+
+
+_WEEKLY_COL_MAP = [
+    ("Driver",           "Driver"),
+    ("week_label",       "Settimana"),
+    ("giorni",           "Gg lavorati"),
+    ("drive_sec",        "Guida sett."),
+    ("work_sec",         "Lavoro sett."),
+    ("max_daily_drive",  "Max giorn."),
+    ("avg_daily_drive",  "Media giorn."),
+    ("giorni_gt_9h",     "Gg >9h"),
+    ("giorni_gt_10h",    "Gg >10h"),
+    ("ok_56h",           "OK 56h?"),
+    ("bisett_drive_sec", "Guida 2-sett."),
+    ("ok_90h",           "OK 90h?"),
+]
+_WEEKLY_TIME_COLS = {"drive_sec", "work_sec", "max_daily_drive", "avg_daily_drive", "bisett_drive_sec"}
+_OK_FILL   = PatternFill("solid", fgColor="C6EFCE")
+_OK_FONT   = Font(bold=True, color="375623")
+_NOK_FILL  = PatternFill("solid", fgColor="FFC7CE")
+_NOK_FONT  = Font(bold=True, color="9C0006")
+
+
+def _write_weekly_analysis_sheet(wb: Workbook, df: pd.DataFrame) -> None:
+    ws = wb.create_sheet("Analisi Settimanale")
+
+    weekly = compute_weekly_analysis(df)
+    weekly["avg_daily_drive"] = weekly.apply(
+        lambda r: r["drive_sec"] / r["giorni"] if r["giorni"] > 0 else 0, axis=1
+    )
+
+    # Header
+    for c_idx, (_, display) in enumerate(_WEEKLY_COL_MAP, 1):
+        cell = ws.cell(row=1, column=c_idx, value=display)
+        cell.fill = _HEADER_FILL
+        cell.font = _HEADER_FONT
+    ws.freeze_panes = "A2"
+
+    alt = False
+    for row_idx, (_, row) in enumerate(weekly.iterrows(), 2):
+        drive_w = int(row["drive_sec"]) if not pd.isna(row["drive_sec"]) else 0
+        ok56    = bool(row["ok_56h"])
+        bisett  = row.get("bisett_drive_sec")
+        ok90    = bool(row["ok_90h"])
+
+        for c_idx, (internal, _) in enumerate(_WEEKLY_COL_MAP, 1):
+            val = row.get(internal)
+
+            if internal in _WEEKLY_TIME_COLS:
+                val = _xl_time(int(val)) if not pd.isna(val) else None
+            elif internal in ("giorni", "giorni_gt_9h", "giorni_gt_10h"):
+                val = int(val) if not pd.isna(val) else None
+            elif internal == "ok_56h":
+                val = "OK" if ok56 else f"SUPERA ({drive_w//3600}:{(drive_w%3600)//60:02d}h)"
+            elif internal == "ok_90h":
+                if pd.isna(row.get("bisett_drive_sec")):
+                    val = "—"
+                else:
+                    val = "OK" if ok90 else f"SUPERA"
+
+            cell = ws.cell(row=row_idx, column=c_idx, value=val)
+
+            if internal in _WEEKLY_TIME_COLS and val is not None:
+                cell.number_format = _TIME_FORMAT
+
+            if internal == "ok_56h":
+                cell.fill = _OK_FILL if ok56 else _NOK_FILL
+                cell.font = _OK_FONT if ok56 else _NOK_FONT
+            elif internal == "ok_90h" and not pd.isna(row.get("bisett_drive_sec")):
+                cell.fill = _OK_FILL if ok90 else _NOK_FILL
+                cell.font = _OK_FONT if ok90 else _NOK_FONT
+            elif not (internal in ("ok_56h", "ok_90h")):
+                base_fill = _ALT_FILL if alt else None
+                if internal == "giorni_gt_10h" and not pd.isna(val) and int(row["giorni_gt_10h"]) > 2:
+                    cell.fill = _VIOL_FILL
+                    cell.font = _VIOL_FONT
+                elif internal == "giorni_gt_9h" and not pd.isna(val) and int(row["giorni_gt_9h"]) > 0:
+                    cell.fill = _WARN_FILL
+                    cell.font = _WARN_FONT
+                elif base_fill:
+                    cell.fill = base_fill
+        alt = not alt
+
+    _autofit(ws)
+    for c_idx, (internal, _) in enumerate(_WEEKLY_COL_MAP, 1):
+        if internal in _WEEKLY_TIME_COLS:
+            col_letter = get_column_letter(c_idx)
+            ws.column_dimensions[col_letter].width = max(
+                ws.column_dimensions[col_letter].width, 10
+            )
+
+
+def write_excel(df: pd.DataFrame, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    wb = Workbook()
+    _write_data_sheet(wb, df)
+    _write_summary_sheet(wb, df)
+    _write_weekly_analysis_sheet(wb, df)
+    wb.save(path)
+
+
+def main():
+    import argparse
+    config = load_config()
+
+    parser = argparse.ArgumentParser(
+        description="Estrai ore tachigrafo da file .ddd",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=f"Config: {_CONFIG_FILE}",
+    )
+    parser.add_argument("folder", nargs="?", type=Path,
+                        help="Cartella con file .ddd (sovrascrive config.ini)")
+    parser.add_argument("output", nargs="?", type=Path,
+                        help="File Excel di output (sovrascrive config.ini)")
+    parser.add_argument("--tz", default=None,
+                        help="Fuso orario locale (default: Europe/Rome o config.ini)")
+    args = parser.parse_args()
+
+    # Risolve fuso orario: CLI > config > default
+    tz_name = args.tz or config["tz"]
+    try:
+        tz = ZoneInfo(tz_name)
+    except ZoneInfoNotFoundError:
+        sys.exit(f"Fuso orario non valido: {tz_name}")
+
+    # Risolve cartelle di input: CLI > config
+    if args.folder:
+        folders = [args.folder]
+    elif config["input_paths"]:
+        folders = config["input_paths"]
+    else:
+        parser.error(
+            "Specificare una cartella oppure configurare [paths] input in config.ini"
+        )
+
+    # Risolve path di output: CLI > config > default
+    out_path = args.output or config["output_path"] or Path("orari_driver.xlsx")
+
+    all_records: list[dict] = []
+    for folder in folders:
+        if not folder.exists():
+            print(f"ATTENZIONE: cartella non trovata: {folder}", file=sys.stderr)
+            continue
+        for file in sorted(folder.glob("*.ddd")):
+            try:
+                all_records.extend(parse_ddd_file(file, tz))
+            except Exception as exc:
+                print(f"ERRORE {file.name}: {exc}", file=sys.stderr)
+
+    if not all_records:
+        sys.exit("Nessun file .ddd valido trovato.")
+
+    df = pd.DataFrame(all_records)
+
+    dupes = df.duplicated(subset=["Driver", "Date"], keep=False)
+    if dupes.any():
+        print("ATTENZIONE: dati sovrapposti (stesso conducente/data, file diversi):", file=sys.stderr)
+        overlap = df[dupes][["Driver", "Date", "Source File"]].sort_values(["Driver", "Date"])
+        print(overlap.to_string(index=False), file=sys.stderr)
+        # Deduplicazione: per stesso conducente/data, mantieni il record più completo
+        df.sort_values("total_sec", ascending=False, inplace=True)
+        df.drop_duplicates(subset=["Driver", "Date"], keep="first", inplace=True)
+        print(f"  → deduplicate: {dupes.sum()} righe rimosse, {len(df)} righe mantenute.", file=sys.stderr)
+
+    df.sort_values(["Driver", "Date"], inplace=True)
+    write_excel(df, out_path)
+    print(f"Creato '{out_path}' con {len(df)} righe.")
+
+
+if __name__ == "__main__":
+    main()
