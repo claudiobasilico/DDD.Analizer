@@ -167,3 +167,52 @@ def test_weekly_analysis_eu_limits(tmp_path):
     # Bisettimanale settimana 2: 58+35 = 93h > 90h → not ok
     assert not w2["ok_90h"]
     assert abs(w2["bisett_drive_sec"] - 93*3600) < 10
+
+
+def test_utilization_analysis(tmp_path):
+    """Verifica calcolo utilizzo: classi, profilo giornaliero, riepilogo conducente."""
+    import pandas as pd
+    from main import compute_utilization, write_excel
+    from datetime import date
+
+    # Driver A: 5 giorni/sett, 8h guida/gg → util = 8h/9h = 88.9% → OTTIMALE
+    # Driver B: 5 giorni/sett, 4h guida/gg → util = 4h/9h = 44.4% → SOTTO-UTILIZZATO
+    rows = []
+    for d in [date(2024, 1, d) for d in range(1, 6)]:  # lun-ven
+        rows.append({"Driver": "Driver A", "Date": d,
+                     "drive_sec": 8*3600, "work_sec": 1800, "avail_sec": 1800,
+                     "total_sec": 8*3600+1800, "note": "", "Source File": "a.ddd"})
+        rows.append({"Driver": "Driver B", "Date": d,
+                     "drive_sec": 4*3600, "work_sec": 900, "avail_sec": 7200,
+                     "total_sec": 4*3600+900, "note": "", "Source File": "b.ddd"})
+
+    df = pd.DataFrame(rows)
+    result = compute_utilization(df)
+
+    weekly = result["weekly"]
+    summ   = result["summary"]
+    dow    = result["dow"]
+
+    # Sezione A: una settimana per driver
+    a_row = weekly[weekly["Driver"] == "Driver A"].iloc[0]
+    b_row = weekly[weekly["Driver"] == "Driver B"].iloc[0]
+    expected_a = (8*3600 + 1800) / (9*3600) * 100   # produttive per giorno / 9h
+    assert abs(a_row["util_pct"] - expected_a) < 0.1
+    assert a_row["util_pct"] > b_row["util_pct"]
+
+    # Sezione B: 5 giorni (lun-ven) per driver
+    assert len(dow[dow["Driver"] == "Driver A"]) == 5
+
+    # Sezione C: riepilogo
+    sa = summ[summ["Driver"] == "Driver A"].iloc[0]
+    sb = summ[summ["Driver"] == "Driver B"].iloc[0]
+    assert sa["avg_util_pct"] > 80
+    assert sb["avg_util_pct"] < 60
+    assert sb["tot_avail_sec"] > sa["tot_avail_sec"]  # B ha più attesa
+
+    # Excel genera foglio Analisi Utilizzo
+    out = tmp_path / "util_test.xlsx"
+    write_excel(df, out)
+    from openpyxl import load_workbook
+    wb = load_workbook(out)
+    assert "Analisi Utilizzo" in wb.sheetnames

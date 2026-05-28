@@ -424,12 +424,297 @@ def _write_weekly_analysis_sheet(wb: Workbook, df: pd.DataFrame) -> None:
             )
 
 
+_GIORNI_ITA = ["Lunedì", "Martedì", "Mercoledì", "Giovedì", "Venerdì", "Sabato", "Domenica"]
+
+_UTIL_SOTTO   = PatternFill("solid", fgColor="DDEBF7")   # azzurro  — sotto-utilizzato
+_UTIL_MODER   = PatternFill("solid", fgColor="FFEB9C")   # giallo   — moderato
+_UTIL_OTT     = PatternFill("solid", fgColor="C6EFCE")   # verde    — ottimale
+_UTIL_ALTA    = PatternFill("solid", fgColor="FFC7CE")   # rosso    — alta intensità
+_SEC_FILL     = PatternFill("solid", fgColor="2E4057")   # intestazione sezione
+_SEC_FONT     = Font(bold=True, color="FFFFFF", size=11)
+
+
+def _util_class(util_pct: float) -> tuple[str, PatternFill]:
+    """Classifica il tasso di utilizzo giornaliero."""
+    if util_pct >= 95:
+        return "ALTA INTENSITÀ", _UTIL_ALTA
+    if util_pct >= 75:
+        return "OTTIMALE", _UTIL_OTT
+    if util_pct >= 50:
+        return "MODERATO", _UTIL_MODER
+    return "SOTTO-UTILIZZATO", _UTIL_SOTTO
+
+
+def compute_utilization(df: pd.DataFrame) -> dict:
+    """
+    Calcola tre insiemi di metriche di utilizzo:
+      - weekly:   per (Driver, settimana)
+      - dowprofile: per (Driver, giorno_settimana)  — media su tutto il periodo
+      - summary:  per Driver                        — indicatori aggregati
+    """
+    df2 = df.copy()
+    df2["_date"]    = pd.to_datetime(df2["Date"])
+    df2["week"]     = df2["_date"].dt.to_period("W-SUN")
+    df2["dow"]      = df2["_date"].dt.dayofweek          # 0=Mon … 6=Sun
+    df2["produttive_sec"] = df2["drive_sec"] + df2["work_sec"]
+
+    # ── Sezione A: per settimana ──────────────────────────────────────────────
+    weekly = (
+        df2.groupby(["Driver", "week"], sort=True)
+        .agg(
+            giorni        = ("Date",           "count"),
+            drive_sec     = ("drive_sec",      "sum"),
+            work_sec      = ("work_sec",       "sum"),
+            avail_sec     = ("avail_sec",      "sum"),
+            produttive_sec= ("produttive_sec", "sum"),
+            date_min      = ("_date",          "min"),
+            date_max      = ("_date",          "max"),
+        )
+        .reset_index()
+    )
+    weekly["util_pct"]     = weekly.apply(
+        lambda r: r["produttive_sec"] / (r["giorni"] * _EU_DAILY_NORMAL) * 100
+        if r["giorni"] > 0 else 0, axis=1
+    )
+    weekly["headroom_h"]   = (_EU_WEEKLY - weekly["drive_sec"]).clip(lower=0) / 3600
+    weekly["week_label"]   = weekly.apply(
+        lambda r: f"{r['date_min'].strftime('%d/%m')}–{r['date_max'].strftime('%d/%m/%Y')}", axis=1
+    )
+
+    # ── Sezione B: profilo per giorno della settimana ─────────────────────────
+    dow = (
+        df2.groupby(["Driver", "dow"], sort=True)
+        .agg(
+            n_giorni      = ("Date",           "count"),
+            drive_sec     = ("drive_sec",      "mean"),
+            work_sec      = ("work_sec",       "mean"),
+            avail_sec     = ("avail_sec",      "mean"),
+            produttive_sec= ("produttive_sec", "mean"),
+        )
+        .reset_index()
+    )
+    dow["util_pct"] = dow["produttive_sec"] / _EU_DAILY_NORMAL * 100
+    dow["giorno"]   = dow["dow"].map(lambda d: _GIORNI_ITA[d])
+
+    # ── Sezione C: riepilogo conducente ───────────────────────────────────────
+    # std dev guida giornaliera
+    std_drive = df2.groupby("Driver")["drive_sec"].std().rename("std_drive_sec")
+    n_weeks   = weekly.groupby("Driver")["week"].count().rename("n_settimane")
+    avg_days  = weekly.groupby("Driver")["giorni"].mean().rename("avg_giorni_sett")
+
+    summary_agg = (
+        df2.groupby("Driver")
+        .agg(
+            avg_drive_sec = ("drive_sec",      "mean"),
+            avg_prod_sec  = ("produttive_sec", "mean"),
+            tot_avail_sec = ("avail_sec",      "sum"),
+            max_drive_sec = ("drive_sec",      "max"),
+            n_giorni_tot  = ("Date",           "count"),
+        )
+        .join(std_drive).join(n_weeks).join(avg_days)
+        .reset_index()
+    )
+    summary_agg["avg_util_pct"] = summary_agg["avg_prod_sec"] / _EU_DAILY_NORMAL * 100
+    summary_agg["cv_pct"]       = (
+        summary_agg["std_drive_sec"] / summary_agg["avg_drive_sec"].replace(0, float("nan")) * 100
+    )
+
+    return {"weekly": weekly, "dow": dow, "summary": summary_agg}
+
+
+def _section_header(ws, row: int, text: str, n_cols: int) -> None:
+    ws.merge_cells(start_row=row, start_column=1, end_row=row, end_column=n_cols)
+    cell = ws.cell(row=row, column=1, value=text)
+    cell.fill = _SEC_FILL
+    cell.font = _SEC_FONT
+
+
+def _write_utilization_sheet(wb: Workbook, df: pd.DataFrame) -> None:
+    ws = wb.create_sheet("Analisi Utilizzo")
+    data = compute_utilization(df)
+
+    # ── Sezione A ─────────────────────────────────────────────────────────────
+    A_COLS = [
+        ("Driver",          "Driver"),
+        ("week_label",      "Settimana"),
+        ("giorni",          "Gg lavorati"),
+        ("drive_sec",       "Guida"),
+        ("work_sec",        "Lavoro"),
+        ("avail_sec",       "Disponibilità"),
+        ("produttive_sec",  "Produttive"),
+        ("util_pct",        "Utilizzo %"),
+        ("headroom_h",      "Margine EU (h)"),
+        ("classe",          "Classe"),
+    ]
+    A_TIME = {"drive_sec", "work_sec", "avail_sec", "produttive_sec"}
+    N_COLS = len(A_COLS)
+
+    cur = 1
+    _section_header(ws, cur, "A — UTILIZZO SETTIMANALE  (produttive / giorni×9h)", N_COLS)
+    cur += 1
+    for c_idx, (_, display) in enumerate(A_COLS, 1):
+        cell = ws.cell(row=cur, column=c_idx, value=display)
+        cell.fill = _HEADER_FILL; cell.font = _HEADER_FONT
+    cur += 1
+
+    alt = False
+    for _, row in data["weekly"].iterrows():
+        util   = float(row["util_pct"])
+        classe, class_fill = _util_class(util)
+        base   = _ALT_FILL if alt else None
+        for c_idx, (internal, _) in enumerate(A_COLS, 1):
+            if internal == "classe":
+                val = classe
+            elif internal in A_TIME:
+                val = _xl_time(int(row[internal]))
+            elif internal == "util_pct":
+                val = round(util, 1)
+            elif internal == "headroom_h":
+                val = round(float(row["headroom_h"]), 1)
+            elif internal == "giorni":
+                val = int(row["giorni"])
+            else:
+                val = row.get(internal)
+            cell = ws.cell(row=cur, column=c_idx, value=val)
+            if internal in A_TIME:
+                cell.number_format = _TIME_FORMAT
+            if internal == "classe":
+                cell.fill = class_fill; cell.font = _TOTAL_FONT
+            elif internal == "util_pct":
+                cell.fill = class_fill
+            elif base:
+                cell.fill = base
+        alt = not alt
+        cur += 1
+
+    cur += 1  # riga vuota
+
+    # ── Sezione B ─────────────────────────────────────────────────────────────
+    B_COLS = [
+        ("Driver",          "Driver"),
+        ("giorno",          "Giorno"),
+        ("n_giorni",        "N° occorrenze"),
+        ("drive_sec",       "Media Guida"),
+        ("work_sec",        "Media Lavoro"),
+        ("avail_sec",       "Media Disponibilità"),
+        ("produttive_sec",  "Media Produttive"),
+        ("util_pct",        "Utilizzo % medio"),
+    ]
+    B_TIME = {"drive_sec", "work_sec", "avail_sec", "produttive_sec"}
+
+    _section_header(ws, cur, "B — PROFILO PER GIORNO DELLA SETTIMANA  (medie sull'intero periodo)", N_COLS)
+    cur += 1
+    for c_idx, (_, display) in enumerate(B_COLS, 1):
+        cell = ws.cell(row=cur, column=c_idx, value=display)
+        cell.fill = _HEADER_FILL; cell.font = _HEADER_FONT
+    cur += 1
+
+    prev_driver = None
+    alt = False
+    for _, row in data["dow"].sort_values(["Driver", "dow"]).iterrows():
+        driver = row["Driver"]
+        if driver != prev_driver:
+            alt = False
+            prev_driver = driver
+        util   = float(row["util_pct"])
+        _, class_fill = _util_class(util)
+        base   = _ALT_FILL if alt else None
+        for c_idx, (internal, _) in enumerate(B_COLS, 1):
+            if internal in B_TIME:
+                val = _xl_time(int(row[internal]))
+            elif internal == "util_pct":
+                val = round(util, 1)
+            elif internal == "n_giorni":
+                val = int(row["n_giorni"])
+            else:
+                val = row.get(internal)
+            cell = ws.cell(row=cur, column=c_idx, value=val)
+            if internal in B_TIME:
+                cell.number_format = _TIME_FORMAT
+            if internal == "util_pct":
+                cell.fill = class_fill
+            elif base:
+                cell.fill = base
+        alt = not alt
+        cur += 1
+
+    cur += 1
+
+    # ── Sezione C ─────────────────────────────────────────────────────────────
+    C_COLS = [
+        ("Driver",          "Driver"),
+        ("n_settimane",     "Settimane"),
+        ("n_giorni_tot",    "Gg totali"),
+        ("avg_giorni_sett", "Gg/sett medi"),
+        ("avg_drive_sec",   "Media guida/gg"),
+        ("max_drive_sec",   "Max guida/gg"),
+        ("avg_util_pct",    "Utilizzo % medio"),
+        ("cv_pct",          "Variabilità %"),
+        ("tot_avail_sec",   "Disponibilità totale"),
+        ("profilo",         "Profilo"),
+    ]
+    C_TIME = {"avg_drive_sec", "max_drive_sec", "tot_avail_sec"}
+
+    _section_header(ws, cur, "C — RIEPILOGO CONDUCENTE", N_COLS)
+    cur += 1
+    for c_idx, (_, display) in enumerate(C_COLS, 1):
+        cell = ws.cell(row=cur, column=c_idx, value=display)
+        cell.fill = _HEADER_FILL; cell.font = _HEADER_FONT
+    cur += 1
+
+    for _, row in data["summary"].sort_values("Driver").iterrows():
+        util    = float(row["avg_util_pct"])
+        cv      = float(row["cv_pct"]) if not pd.isna(row["cv_pct"]) else 0
+        classe, class_fill = _util_class(util)
+        avail_h = row["tot_avail_sec"] / 3600
+        profilo_parts = [classe]
+        if cv > 40:
+            profilo_parts.append("scheduling irregolare")
+        if avail_h > 10:
+            profilo_parts.append(f"{avail_h:.0f}h attesa recuperabili")
+        profilo = " · ".join(profilo_parts)
+
+        for c_idx, (internal, _) in enumerate(C_COLS, 1):
+            if internal in C_TIME:
+                val = _xl_time(int(row[internal]))
+            elif internal == "avg_util_pct":
+                val = round(util, 1)
+            elif internal == "cv_pct":
+                val = round(cv, 1)
+            elif internal == "avg_giorni_sett":
+                val = round(float(row["avg_giorni_sett"]), 1)
+            elif internal in ("n_settimane", "n_giorni_tot"):
+                val = int(row[internal])
+            elif internal == "profilo":
+                val = profilo
+            else:
+                val = row.get(internal)
+            cell = ws.cell(row=cur, column=c_idx, value=val)
+            if internal in C_TIME:
+                cell.number_format = _TIME_FORMAT
+            if internal in ("avg_util_pct", "profilo"):
+                cell.fill = class_fill
+                if internal == "profilo":
+                    cell.font = _TOTAL_FONT
+        cur += 1
+
+    _autofit(ws)
+    # Larghezza minima colonne tempo
+    for c_idx, (internal, _) in enumerate(A_COLS, 1):
+        if internal in A_TIME:
+            col_letter = get_column_letter(c_idx)
+            ws.column_dimensions[col_letter].width = max(
+                ws.column_dimensions[col_letter].width, 10
+            )
+
+
 def write_excel(df: pd.DataFrame, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     wb = Workbook()
     _write_data_sheet(wb, df)
     _write_summary_sheet(wb, df)
     _write_weekly_analysis_sheet(wb, df)
+    _write_utilization_sheet(wb, df)
     wb.save(path)
 
 
