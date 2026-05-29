@@ -15,17 +15,17 @@ Nessuna dipendenza esterna per il parsing DDD: il modulo `ddd_reader.py` è un p
 
 ```bash
 python app.py
-# oppure
-flask --app app run
 ```
 
-Apre `http://localhost:5000` con un'interfaccia grafica che permette di:
+Apre `http://localhost:5006` (raggiungibile anche da altri host nella LAN su porta 5006).
 
-1. **Selezionare la cartella** dei file `.ddd` (pre-caricata da `config.ini` se configurata)
-2. **Scansionare** i file per ottenere: numero di file, intervallo date disponibile, lista conducenti
-3. **Scegliere il periodo** da analizzare (i record fuori range vengono scartati)
-4. **Filtrare per conducente** tramite combo box popolata dalla scansione (opzionale)
-5. **Generare il report Excel** e scaricarlo direttamente dal browser
+Flusso operativo:
+
+1. **Cartella** — inserisci il percorso della cartella con i file `.ddd` (pre-caricato da `config.ini` se configurato)
+2. **Scansiona** — rileva in pochi secondi: numero di file, intervallo date disponibile, lista conducenti (lettura veloce: solo header record, nessuna decodifica attività)
+3. **Periodo** — seleziona data inizio / fine; i record fuori range vengono scartati in fase di elaborazione
+4. **Conducente** — combo box popolata dalla scansione; lascia "Tutti" per includere tutti i conducenti
+5. **Genera Report** — produce l'Excel e lo propone per il download diretto dal browser (oppure lo salva nel percorso specificato nel campo Output)
 
 ## Utilizzo
 
