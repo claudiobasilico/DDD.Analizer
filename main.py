@@ -71,6 +71,12 @@ def parse_ddd_file(path: Path, tz: ZoneInfo) -> list[dict]:
     daily_stats: dict = defaultdict(lambda: {"drive_sec": 0, "work_sec": 0, "avail_sec": 0})
 
     for act in reader.activities:
+        # REST non contribuisce ad alcun bucket e non deve creare entry nel
+        # defaultdict (anche se _add_seconds lo ignora, il semplice accesso
+        # daily_stats[key] creerebbe una riga fantasma con tutti zeri).
+        if act.kind.value == 0:   # ActivityKind.REST == 0
+            continue
+
         # Converte in ora locale: il giorno di riferimento è quello locale del conducente,
         # non UTC (un'attività 23:00–01:00 CET deve dividersi su due giorni locali).
         start = act.start_time.astimezone(tz)
@@ -96,6 +102,9 @@ def parse_ddd_file(path: Path, tz: ZoneInfo) -> list[dict]:
     rows = []
     for d, v in daily_stats.items():
         drive = v["drive_sec"]
+        # Scarta righe fantasma: nessuna attività produttiva registrata
+        if drive == 0 and v["work_sec"] == 0 and v["avail_sec"] == 0:
+            continue
         if drive > 86400:
             print(f"ATTENZIONE: guida >24h in {driver_name} {d} ({drive/3600:.1f}h) — dati corrotti ignorati", file=sys.stderr)
             continue
@@ -802,7 +811,9 @@ def compute_presence(df: pd.DataFrame) -> dict:
         gg_lun_ven = sum(1 for d in all_days if d.dayofweek < _WORK_DOW_MAX)
 
         attivi_lun_ven  = int((grp["dow"] < _WORK_DOW_MAX).sum())
-        attivi_sabato   = int((grp["dow"] == 5).sum())
+        sab_grp         = grp[grp["dow"] == 5]
+        attivi_sab_guida = int((sab_grp["drive_sec"] > 0).sum())
+        attivi_sab_altro = int(((sab_grp["drive_sec"] == 0) & (sab_grp["work_sec"] > 0)).sum())
         attivi_domenica = int((grp["dow"] == 6).sum())
         inattivi        = gg_lun_ven - attivi_lun_ven
 
@@ -836,7 +847,8 @@ def compute_presence(df: pd.DataFrame) -> dict:
             "gg_lun_ven":      gg_lun_ven,
             "gg_attivi":       attivi_lun_ven,
             "gg_inattivi":     inattivi,
-            "gg_sabato":       attivi_sabato,
+            "gg_sab_guida":    attivi_sab_guida,
+            "gg_sab_altro":    attivi_sab_altro,
             "gg_domenica_lav": attivi_domenica,
             "tasso_pct":       round(tasso_periodo, 1),
             "ferie_stimate":   ferie_stimate,
@@ -867,21 +879,24 @@ def compute_presence(df: pd.DataFrame) -> dict:
         p_end   = month.to_timestamp("D", "e")
         all_m   = pd.date_range(p_start, p_end, freq="D")
         ls_mese = sum(1 for d in all_m if d.dayofweek < _WORK_DOW_MAX)
-        gg_att  = int((grp["dow"] < _WORK_DOW_MAX).sum())
-        gg_sab  = int((grp["dow"] == 5).sum())
-        gg_dom  = int((grp["dow"] == 6).sum())
-        fest_m  = _festività_comuni(p_start.date(), p_end.date())
-        tasso_m = gg_att / ls_mese * 100 if ls_mese > 0 else 0.0
+        gg_att       = int((grp["dow"] < _WORK_DOW_MAX).sum())
+        sab_m        = grp[grp["dow"] == 5]
+        gg_sab_g     = int((sab_m["drive_sec"] > 0).sum())
+        gg_sab_a     = int(((sab_m["drive_sec"] == 0) & (sab_m["work_sec"] > 0)).sum())
+        gg_dom       = int((grp["dow"] == 6).sum())
+        fest_m       = _festività_comuni(p_start.date(), p_end.date())
+        tasso_m      = gg_att / ls_mese * 100 if ls_mese > 0 else 0.0
         monthly_rows.append({
-            "Driver":          driver,
-            "Mese":            str(month),
-            "gg_lun_ven_mese": ls_mese,
-            "gg_attivi":       gg_att,
-            "gg_inattivi":     ls_mese - gg_att,
-            "gg_sabato":       gg_sab,
-            "gg_domenica_lav": gg_dom,
-            "fest_mese":       fest_m,
-            "tasso_pct":       round(tasso_m, 1),
+            "Driver":           driver,
+            "Mese":             str(month),
+            "gg_lun_ven_mese":  ls_mese,
+            "gg_attivi":        gg_att,
+            "gg_inattivi":      ls_mese - gg_att,
+            "gg_sab_guida":     gg_sab_g,
+            "gg_sab_altro":     gg_sab_a,
+            "gg_domenica_lav":  gg_dom,
+            "fest_mese":        fest_m,
+            "tasso_pct":        round(tasso_m, 1),
         })
 
     monthly = pd.DataFrame(monthly_rows).sort_values(["Driver", "Mese"])
@@ -893,6 +908,42 @@ def _write_presence_sheet(wb: Workbook, df: pd.DataFrame) -> None:
     data = compute_presence(df)
     n_drivers = len(data["per_driver"])
 
+    # ── Note interpretative ───────────────────────────────────────────────────
+    NOTE_LINES = [
+        "LEGENDA FOGLIO PRESENZE",
+        "",
+        "Gg Lun-Ven      = giorni lun-ven nel periodo (denominatore tasso presenza)",
+        "Gg lavorati     = giorni lun-ven in cui il tachigrafo ha registrato attività",
+        "Gg assenti      = Gg Lun-Ven − Gg lavorati (include ferie, malattia, ecc.)",
+        "Sab con guida   = sabati con driving > 0 (l'autista ha guidato di sabato)",
+        "Sab altro lav.  = sabati con 'altro lavoro' (carico/scarico) senza guida",
+        "Dom lavorate    = domeniche con attività (guida o lavoro) — normalmente 0",
+        "",
+        "Tasso presenza % = Gg lavorati / Gg Lun-Ven × 100",
+        "Tasso corretto % = Gg lavorati / Gg disponibili × 100",
+        "  dove Gg disponibili = Gg Lun-Ven − ferie stimate − festività comuni − ROL stimati",
+        "",
+        "Ferie stimate   = 22 gg/anno × (mesi periodo / 12)  [CCNL autotrasporto, sett. corta]",
+        "Festività       = 1 gen, Pasquetta, 1 mag, 25 dic, 26 dic cadenti Lun-Ven",
+        "                  (comuni IT e CH; escluse festività nazionali esclusive)",
+        "ROL stimati     = 3 gg/anno × (mesi periodo / 12)  [ex festività abolite]",
+        "",
+        "Mesi gap        = mesi nel periodo senza nessun record (scarico parziale carta)",
+        "Tasso mesi att. = tasso calcolato solo sui mesi con almeno un record",
+        "                  (più affidabile in presenza di gap)  ",
+    ]
+    NOTE_FILL = PatternFill("solid", fgColor="EBF3FB")
+    NOTE_FONT_TITLE = Font(bold=True, color="1F4E79", size=11)
+    NOTE_FONT = Font(color="444444", size=9)
+
+    cur = 1
+    for i, line in enumerate(NOTE_LINES):
+        cell = ws.cell(row=cur, column=1, value=line)
+        cell.fill = NOTE_FILL
+        cell.font = NOTE_FONT_TITLE if i == 0 else NOTE_FONT
+        cur += 1
+    cur += 1  # riga vuota dopo le note
+
     # ── Sezione A: Classifica ─────────────────────────────────────────────────
     A_COLS = [
         ("rank",           "Rank"),
@@ -903,7 +954,8 @@ def _write_presence_sheet(wb: Workbook, df: pd.DataFrame) -> None:
         ("gg_lun_ven",     "Gg Lun-Ven"),
         ("gg_attivi",      "Gg lavorati"),
         ("gg_inattivi",    "Gg assenti"),
-        ("gg_sabato",      "Sab lavorati"),
+        ("gg_sab_guida",   "Sab con guida"),
+        ("gg_sab_altro",   "Sab altro lav."),
         ("gg_domenica_lav","Dom lavorate"),
         ("tasso_pct",      "Tasso presenza %"),
         ("vs_media_pp",    "vs Media (pp)"),
@@ -922,13 +974,12 @@ def _write_presence_sheet(wb: Workbook, df: pd.DataFrame) -> None:
 
     _INT_FIELDS = {
         "gg_periodo", "gg_lun_ven", "gg_attivi", "gg_inattivi",
-        "gg_sabato", "gg_domenica_lav", "rank",
+        "gg_sab_guida", "gg_sab_altro", "gg_domenica_lav", "rank",
         "ferie_stimate", "fest_periodo", "rol_stimati", "gg_disponibili",
         "n_mesi_tot", "n_mesi_dati", "gap_mesi",
     }
     _FLOAT_FIELDS = {"tasso_pct", "vs_media_pp", "tasso_corretto", "tasso_mesi_att"}
 
-    cur = 1
     _section_header(ws, cur,
         "A — CLASSIFICA PRESENZE  (giorni attivi Lun-Ven / giorni Lun-Ven nel periodo; "
         "tasso corretto = su giorni disponibili al netto ferie+festività+ROL)", N_COLS)
@@ -994,15 +1045,16 @@ def _write_presence_sheet(wb: Workbook, df: pd.DataFrame) -> None:
 
     # ── Sezione B: Dettaglio mensile ──────────────────────────────────────────
     B_COLS = [
-        ("Driver",         "Driver"),
-        ("Mese",           "Mese"),
-        ("gg_lun_ven_mese","Gg Lun-Ven"),
-        ("gg_attivi",      "Gg lavorati"),
-        ("gg_inattivi",    "Gg assenti"),
-        ("gg_sabato",      "Sab lavorati"),
-        ("gg_domenica_lav","Dom lavorate"),
-        ("fest_mese",      "Festività"),
-        ("tasso_pct",      "Tasso %"),
+        ("Driver",          "Driver"),
+        ("Mese",            "Mese"),
+        ("gg_lun_ven_mese", "Gg Lun-Ven"),
+        ("gg_attivi",       "Gg lavorati"),
+        ("gg_inattivi",     "Gg assenti"),
+        ("gg_sab_guida",    "Sab con guida"),
+        ("gg_sab_altro",    "Sab altro lav."),
+        ("gg_domenica_lav", "Dom lavorate"),
+        ("fest_mese",       "Festività"),
+        ("tasso_pct",       "Tasso %"),
     ]
 
     _section_header(ws, cur, "B — DETTAGLIO MENSILE", N_COLS)
@@ -1024,7 +1076,7 @@ def _write_presence_sheet(wb: Workbook, df: pd.DataFrame) -> None:
         for c_idx, (internal, _) in enumerate(B_COLS, 1):
             val = row.get(internal)
             if internal in ("gg_lun_ven_mese", "gg_attivi", "gg_inattivi",
-                            "gg_sabato", "gg_domenica_lav", "fest_mese"):
+                            "gg_sab_guida", "gg_sab_altro", "gg_domenica_lav", "fest_mese"):
                 val = int(val)
             elif internal == "tasso_pct":
                 val = float(val)
