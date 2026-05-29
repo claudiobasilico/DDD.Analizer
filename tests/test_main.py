@@ -267,3 +267,28 @@ def test_presence_ranking(tmp_path):
     from openpyxl import load_workbook
     wb = load_workbook(out)
     assert "Presenze" in wb.sheetnames
+
+
+def test_no_phantom_sunday_from_midnight_split(tmp_path):
+    """Attività che finisce esattamente a mezzanotte non deve creare entry per il giorno dopo."""
+    from zoneinfo import ZoneInfo
+    from main import parse_ddd_file
+
+    tz = ZoneInfo("Europe/Rome")
+    # Sabato 22:00 UTC = 23:00 CET → fine a 00:00 CET domenica (= 23:00 UTC sabato)
+    # end esattamente a mezzanotte locale → nessuna entry domenica
+    start = datetime(2024, 1, 6, 21, 0, 0, tzinfo=timezone.utc)   # sab 22:00 CET
+    end   = datetime(2024, 1, 6, 23, 0, 0, tzinfo=timezone.utc)   # dom 00:00 CET
+
+    activity = Activity(start_time=start, end_time=end, kind=ActivityKind.DRIVING)
+
+    dummy = tmp_path / "test.ddd"
+    dummy.write_bytes(b"")
+
+    with patch("main.Reader.from_file", return_value=_make_mock_reader("ROSSI MARIO", [activity])):
+        rows = parse_ddd_file(dummy, tz)
+
+    dates = {r["Date"] for r in rows}
+    from datetime import date
+    assert date(2024, 1, 7) not in dates, "domenica fantasma creata da split a mezzanotte"
+    assert date(2024, 1, 6) in dates    # sabato presente

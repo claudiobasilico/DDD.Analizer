@@ -91,16 +91,23 @@ Colonne aggiuntive: ore disponibilità (attesa non produttiva), margine EU rimas
 **C — Riepilogo conducente** — media utilizzo%, variabilità scheduling (CV%), ore disponibilità totali recuperabili, profilo sintetico: es. `SOTTO-UTILIZZATO · scheduling irregolare · 21h attesa recuperabili`.
 
 ### 5 — Presenze
-Confronto tra colleghi su presenza e attività.
+Confronto tra colleghi su presenza e attività. Basato su **settimana corta (5 giorni, Lun-Ven)** secondo CCNL Autotrasporto Merci e Logistica.
 
 **A — Classifica** (ordinata per tasso presenza decrescente):
 - Rank con colori oro/argento/bronzo per i primi tre
-- Tasso presenza % = giorni attivi Lun-Sab / giorni Lun-Sab nel periodo
+- **Tasso presenza %** = giorni attivi Lun-Ven / giorni Lun-Ven nel periodo
 - **vs Media (pp)**: punti percentuali sopra/sotto la media di tutti i colleghi
-- Domeniche lavorate evidenziate
+- **Tasso corretto %** = giorni attivi / giorni disponibili, dove:
+  - `giorni disponibili = Gg Lun-Ven − ferie stimate − festività comuni − ROL stimati`
+  - **Ferie stimate**: 22 gg/anno × (mesi periodo / 12) — CCNL settimana corta
+  - **Festività comuni IT+CH**: 1 gen, Pasquetta, 1 mag, 25 dic, 26 dic cadenti Lun-Ven
+    *(escluse festività nazionali esclusive: 6 gen, 25 apr, 2 giu per IT; 1 ago, Karfreitag, Ascensione per CH)*
+  - **ROL stimati**: 3 gg/anno × (mesi periodo / 12)
+- Sabati e domeniche lavorate tracciate separatamente (attività fuori orario ordinario)
+- Mesi gap: mesi del periodo senza alcun record (lacune da scarico parziale carta)
 - Riga "MEDIA COLLEGHI" in fondo
 
-**B — Dettaglio mensile** — stessa metrica scomposta per mese, utile per rilevare assenze prolungate o stagionalità.
+**B — Dettaglio mensile** — stessa metrica scomposta per mese, con colonna festività del mese. Utile per rilevare assenze prolungate o stagionalità.
 
 ## Gestione file multipli / sovrapposizioni
 
