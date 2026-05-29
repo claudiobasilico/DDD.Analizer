@@ -1157,15 +1157,28 @@ def main():
 
     df = pd.DataFrame(all_records)
 
+    n_before = len(df)
     dupes = df.duplicated(subset=["Driver", "Date"], keep=False)
     if dupes.any():
+        # Conflitti reali: stesso (Driver, Date) ma drive/work/avail diversi
+        conflict_mask = dupes & df.groupby(["Driver", "Date"])[
+            ["drive_sec", "work_sec", "avail_sec"]
+        ].transform("nunique").gt(1).any(axis=1)
+        n_conflicts = int(df[conflict_mask][["Driver", "Date"]].drop_duplicates().shape[0])
+
         print("ATTENZIONE: dati sovrapposti (stesso conducente/data, file diversi):", file=sys.stderr)
         overlap = df[dupes][["Driver", "Date", "Source File"]].sort_values(["Driver", "Date"])
         print(overlap.to_string(index=False), file=sys.stderr)
         # Deduplicazione: per stesso conducente/data, mantieni il record più completo
         df.sort_values("total_sec", ascending=False, inplace=True)
         df.drop_duplicates(subset=["Driver", "Date"], keep="first", inplace=True)
-        print(f"  → deduplicate: {dupes.sum()} righe rimosse, {len(df)} righe mantenute.", file=sys.stderr)
+        n_removed = n_before - len(df)
+        print(
+            f"  → sovrapposizioni: {n_removed} righe rimosse su {n_before} "
+            f"({n_removed * 100 / n_before:.0f}%); {len(df)} righe mantenute; "
+            f"{n_conflicts} giornate con valori discordanti.",
+            file=sys.stderr,
+        )
 
     df.sort_values(["Driver", "Date"], inplace=True)
     write_excel(df, out_path)

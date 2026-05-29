@@ -201,15 +201,27 @@ def api_run():
         if df.empty:
             return jsonify({"error": f"Nessun dato per il conducente '{driver_name}' nel periodo selezionato."}), 404
 
-    # Deduplicate overlapping files
-    dupes = df.duplicated(subset=["Driver", "Date"], keep=False)
-    if dupes.any():
-        n_dupes = int(dupes.sum())
-        df = df.sort_values("total_sec", ascending=False)
-        df = df.drop_duplicates(subset=["Driver", "Date"], keep="first")
-        parse_warnings.append(
-            f"Dati sovrapposti: {n_dupes} righe duplicate rimosse (mantenuto il record piu' completo)."
-        )
+    # Deduplicate overlapping files.
+    # Una carta DDD contiene un buffer rolling di ~28 giorni: download successivi
+    # condividono ~27 giorni di dati identici. Sovrapposizioni alte sono normali.
+    n_before = len(df)
+    # Conflitti reali: stesso (Driver, Date) ma valori diversi → segnale di
+    # parsing incoerente o di giornata parziale catturata al momento del download.
+    conflict_mask = df.duplicated(subset=["Driver", "Date"], keep=False) & \
+        df.groupby(["Driver", "Date"])[["drive_sec", "work_sec", "avail_sec"]] \
+          .transform("nunique").gt(1).any(axis=1)
+    n_conflicts = int(df[conflict_mask][["Driver", "Date"]].drop_duplicates().shape[0])
+
+    df = df.sort_values("total_sec", ascending=False)
+    df = df.drop_duplicates(subset=["Driver", "Date"], keep="first")
+    n_removed = n_before - len(df)
+    if n_removed > 0:
+        msg = (f"Sovrapposizioni DDD: {n_removed} righe rimosse su {n_before} "
+               f"({n_removed * 100 / n_before:.0f}% — normale: buffer carta ~28gg/scarico).")
+        if n_conflicts > 0:
+            msg += (f" Di queste, {n_conflicts} giornate con valori discordanti "
+                    f"tra file diversi (mantenuto il record con piu' attivita').")
+        parse_warnings.append(msg)
 
     df = df.sort_values(["Driver", "Date"])
 
