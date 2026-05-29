@@ -6,10 +6,26 @@ Legge file `.ddd` di download carta conducente (tachigrafo digitale) e genera un
 
 ```
 Python >= 3.9
-pip install pandas openpyxl
+pip install pandas openpyxl flask
 ```
 
 Nessuna dipendenza esterna per il parsing DDD: il modulo `ddd_reader.py` è un parser binario nativo.
+
+## Interfaccia Web
+
+```bash
+python app.py
+# oppure
+flask --app app run
+```
+
+Apre `http://localhost:5000` con un'interfaccia grafica che permette di:
+
+1. **Selezionare la cartella** dei file `.ddd` (pre-caricata da `config.ini` se configurata)
+2. **Scansionare** i file per ottenere: numero di file, intervallo date disponibile, lista conducenti
+3. **Scegliere il periodo** da analizzare (i record fuori range vengono scartati)
+4. **Filtrare per conducente** tramite combo box popolata dalla scansione (opzionale)
+5. **Generare il report Excel** e scaricarlo direttamente dal browser
 
 ## Utilizzo
 

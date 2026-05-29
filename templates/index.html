@@ -1,0 +1,229 @@
+{% extends "base.html" %}
+
+{% block title %}DDD Analyzer{% endblock %}
+
+{% block content %}
+
+<!-- SORGENTE DATI -->
+<div class="card">
+  <div class="card-head">
+    <span>Sorgente dati</span>
+    <span id="scan-badge"></span>
+  </div>
+
+  <div class="row">
+    <div class="col full">
+      <div class="field">
+        <label>Cartella file DDD</label>
+        <input type="text" id="folder" placeholder="es. C:\Dati\DDD oppure /mnt/c/Dati/DDD"
+               value="{{ default_folder }}" autocomplete="off">
+      </div>
+    </div>
+  </div>
+
+  <div class="row" style="gap:8px; align-items:center;">
+    <button class="btn btn-ghost btn-sm" id="btn-scan" onclick="doScan()">
+      Scansiona
+    </button>
+    <span id="scan-spinner" style="display:none;"><span class="spinner"></span></span>
+  </div>
+
+  <div class="scan-meta" id="scan-meta"></div>
+</div>
+
+<!-- PARAMETRI -->
+<div class="card">
+  <div class="card-head">Parametri analisi</div>
+
+  <div class="row">
+    <div class="col">
+      <div class="field">
+        <label>Data da</label>
+        <input type="date" id="date-from" value="{{ default_date_from }}">
+      </div>
+    </div>
+    <div class="col">
+      <div class="field">
+        <label>Data a</label>
+        <input type="date" id="date-to" value="{{ default_date_to }}">
+      </div>
+    </div>
+    <div class="col">
+      <div class="field">
+        <label>Conducente</label>
+        <select id="driver">
+          <option value="">— Tutti —</option>
+        </select>
+      </div>
+    </div>
+  </div>
+
+  <div class="row">
+    <div class="col">
+      <div class="field">
+        <label>Fuso orario</label>
+        <select id="tz">
+          <option value="Europe/Rome" {% if default_tz == 'Europe/Rome' %}selected{% endif %}>Europe/Rome</option>
+          <option value="Europe/Zurich" {% if default_tz == 'Europe/Zurich' %}selected{% endif %}>Europe/Zurich</option>
+          <option value="UTC">UTC</option>
+        </select>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- OUTPUT -->
+<div class="card">
+  <div class="card-head">Output</div>
+  <div class="row">
+    <div class="col full">
+      <div class="field">
+        <label>File Excel di output (facoltativo)</label>
+        <input type="text" id="output-path" placeholder="Lascia vuoto per download temporaneo"
+               value="{{ default_output }}">
+      </div>
+      <div class="hint">Se specificato il file viene salvato in quel percorso; altrimenti viene proposto per il download.</div>
+    </div>
+  </div>
+</div>
+
+<!-- ACTION -->
+<div style="display:flex; gap:10px; align-items:center; margin-bottom:16px;">
+  <button class="btn btn-primary" id="btn-run" onclick="doRun()">
+    Genera Report
+  </button>
+  <span id="run-spinner" style="display:none;"><span class="spinner"></span></span>
+</div>
+
+<div id="result-area"></div>
+
+{% endblock %}
+
+{% block extra_js %}
+<script>
+const $ = id => document.getElementById(id);
+
+async function doScan() {
+  const folder = $('folder').value.trim();
+  if (!folder) { showErr('Specifica la cartella dei file DDD.'); return; }
+
+  $('scan-spinner').style.display = '';
+  $('btn-scan').disabled = true;
+  $('scan-meta').innerHTML = '';
+  $('scan-badge').innerHTML = '';
+
+  try {
+    const res = await fetch('/api/scan', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({folder})
+    });
+    const data = await res.json();
+    if (!res.ok || data.error) { showErr(data.error || 'Errore scansione.'); return; }
+
+    // populate badge
+    $('scan-badge').innerHTML =
+      `<span class="badge badge-info">${data.file_count} file</span>`;
+
+    // populate meta
+    let meta = '';
+    if (data.date_min && data.date_max) {
+      meta += `<span class="badge badge-ok">${data.date_min} &rarr; ${data.date_max}</span>`;
+      $('date-from').value = data.date_min;
+      $('date-to').value   = data.date_max;
+    }
+    if (data.drivers && data.drivers.length) {
+      meta += `<span class="badge badge-info">${data.drivers.length} conducent${data.drivers.length === 1 ? 'e' : 'i'}</span>`;
+    }
+    $('scan-meta').innerHTML = meta;
+
+    // populate driver combo
+    const sel = $('driver');
+    sel.innerHTML = '<option value="">— Tutti —</option>';
+    (data.drivers || []).forEach(d => {
+      const opt = document.createElement('option');
+      opt.value = d; opt.textContent = d;
+      sel.appendChild(opt);
+    });
+
+    clearResult();
+  } catch(e) {
+    showErr('Errore di rete: ' + e.message);
+  } finally {
+    $('scan-spinner').style.display = 'none';
+    $('btn-scan').disabled = false;
+  }
+}
+
+async function doRun() {
+  const folder   = $('folder').value.trim();
+  const dateFrom = $('date-from').value;
+  const dateTo   = $('date-to').value;
+  const driver   = $('driver').value;
+  const tz       = $('tz').value;
+  const output   = $('output-path').value.trim();
+
+  if (!folder) { showErr('Specifica la cartella dei file DDD.'); return; }
+  if (!dateFrom || !dateTo) { showErr('Specifica il periodo di analisi.'); return; }
+  if (dateFrom > dateTo) { showErr('Data inizio successiva alla data fine.'); return; }
+
+  $('run-spinner').style.display = '';
+  $('btn-run').disabled = true;
+  clearResult();
+
+  try {
+    const res = await fetch('/api/run', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({folder, date_from: dateFrom, date_to: dateTo, driver, tz, output})
+    });
+    const data = await res.json();
+    if (!res.ok || data.error) { showErr(data.error || 'Errore elaborazione.'); return; }
+
+    let html = `<div class="alert alert-ok">
+      <div class="alert-body">
+        <div class="alert-title">Report generato</div>
+        <div>${data.rows} righe &middot; ${data.drivers} conducent${data.drivers === 1 ? 'e' : 'i'}</div>
+        ${data.download_url ? `<div style="margin-top:8px;">
+          <a href="${data.download_url}" class="btn btn-success btn-sm" download>
+            Scarica Excel
+          </a>
+        </div>` : `<div style="margin-top:6px;font-size:11px;color:var(--text2);">Salvato: ${data.saved_to}</div>`}
+      </div>
+    </div>`;
+
+    if (data.warnings && data.warnings.length) {
+      html += `<div class="alert alert-warn">
+        <div class="alert-body">
+          <div class="alert-title">Avvisi (${data.warnings.length})</div>
+          <ul style="margin:4px 0 0 16px;font-size:11px;">
+            ${data.warnings.map(w => `<li>${w}</li>`).join('')}
+          </ul>
+        </div>
+      </div>`;
+    }
+
+    $('result-area').innerHTML = html;
+  } catch(e) {
+    showErr('Errore di rete: ' + e.message);
+  } finally {
+    $('run-spinner').style.display = 'none';
+    $('btn-run').disabled = false;
+  }
+}
+
+function showErr(msg) {
+  $('result-area').innerHTML =
+    `<div class="alert alert-err"><div class="alert-body">${msg}</div></div>`;
+}
+
+function clearResult() {
+  $('result-area').innerHTML = '';
+}
+
+// Auto-scan se cartella pre-caricata da config.ini
+window.addEventListener('DOMContentLoaded', () => {
+  if ($('folder').value.trim()) doScan();
+});
+</script>
+{% endblock %}
