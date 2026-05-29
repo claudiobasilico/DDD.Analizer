@@ -136,7 +136,21 @@ non creano righe per il giorno successivo (fix anti-phantom). Righe con
 
 ## Gestione file multipli / sovrapposizioni
 
-Se più file `.ddd` coprono lo stesso conducente e la stessa data (es. download successivi della stessa carta), viene stampato un avviso e si mantiene il record con `total_sec` maggiore (dato più completo).
+Ogni carta DDD contiene un **buffer rolling di ~28 giorni**: scarichi successivi della stessa carta condividono inevitabilmente ~27 giorni di dati. Su periodi lunghi con scarichi frequenti è normale vedere **>80% di righe sovrapposte** rimosse.
+
+Logica di deduplicazione (chiave: `Driver` + `Date`):
+
+1. Si ordina per `total_sec` decrescente
+2. Si mantiene il primo record per ogni coppia (Driver, Date) — quello con maggiore attività registrata
+3. L'avviso a fine elaborazione riporta:
+   - **Righe rimosse** (reali, non il conteggio del gruppo) e percentuale sul totale
+   - **Giornate con valori discordanti** tra file diversi (drive/work/avail non identici): tipicamente giornate parziali al momento dello scarico, completate negli scarichi successivi — l'heuristic `max(total_sec)` seleziona il record più completo
+
+Esempio reale (12 file Bardelli, periodo 2020-08 → 2022-11):
+```
+Sovrapposizioni DDD: 988 righe rimosse su 1162 (85%). Di queste,
+9 giornate con valori discordanti tra file diversi.
+```
 
 ## Formato DDD
 
