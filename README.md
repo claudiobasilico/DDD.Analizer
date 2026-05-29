@@ -103,11 +103,20 @@ Confronto tra colleghi su presenza e attività. Basato su **settimana corta (5 g
   - **Festività comuni IT+CH**: 1 gen, Pasquetta, 1 mag, 25 dic, 26 dic cadenti Lun-Ven
     *(escluse festività nazionali esclusive: 6 gen, 25 apr, 2 giu per IT; 1 ago, Karfreitag, Ascensione per CH)*
   - **ROL stimati**: 3 gg/anno × (mesi periodo / 12)
-- Sabati e domeniche lavorate tracciate separatamente (attività fuori orario ordinario)
+- **Sab con guida**: sabati con `drive_sec > 0` (guida reale fuori orario ordinario)
+- **Sab altro lav.**: sabati con solo "altro lavoro" (carico/scarico/amm., `work_sec > 0`, `drive_sec = 0`)
+- **Dom lavorate**: domeniche con qualsiasi attività (normalmente 0 per autisti regolari)
 - Mesi gap: mesi del periodo senza alcun record (lacune da scarico parziale carta)
 - Riga "MEDIA COLLEGHI" in fondo
+- **Legenda** integrata in cima al foglio con spiegazione di ogni parametro
 
-**B — Dettaglio mensile** — stessa metrica scomposta per mese, con colonna festività del mese. Utile per rilevare assenze prolungate o stagionalità.
+**B — Dettaglio mensile** — stessa metrica scomposta per mese, con colonne sabati e festività. Utile per rilevare assenze prolungate o stagionalità.
+
+### Note sui sabati e domeniche
+
+Il tachigrafo registra in UTC. Attività che finiscono esattamente a mezzanotte locale
+non creano righe per il giorno successivo (fix anti-phantom). Righe con
+`drive = work = avail = 0` sono scartate (artefatti da attività REST che attraversano la mezzanotte).
 
 ## Gestione file multipli / sovrapposizioni
 
